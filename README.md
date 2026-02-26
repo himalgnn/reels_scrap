@@ -99,6 +99,8 @@ Set these in Vercel Project Settings → Environment Variables:
 - `API_KEY`
 - `REEL_CACHE_TTL_SECONDS` (optional)
 - `RATE_LIMIT_TTL_SECONDS` (optional)
+- `INSTAGRAM_MAX_CONCURRENCY` (optional, default: `2`)
+- `INSTAGRAM_MIN_REQUEST_INTERVAL_SECONDS` (optional, default: `1.0`)
 
 ### Notes
 
@@ -291,6 +293,7 @@ For production deployment, consider using environment variables for:
 - Database connections
 - Rate limiting settings
 - CORS origins
+- Instagram scrape concurrency and pacing
 
 Create a `.env` file and use `python-dotenv` (already in requirements):
 
@@ -299,7 +302,9 @@ from dotenv import load_dotenv
 import os
 
 load_dotenv()
-api_key = os.getenv("INSTAGRAM_API_KEY")
+api_key = os.getenv("API_KEY")
+max_concurrency = os.getenv("INSTAGRAM_MAX_CONCURRENCY", "2")
+min_interval = os.getenv("INSTAGRAM_MIN_REQUEST_INTERVAL_SECONDS", "1.0")
 ```
 
 ## Production Deployment 🚀

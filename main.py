@@ -1,8 +1,11 @@
 import asyncio
 import logging
 import os
+import random
+import time
 from datetime import datetime
-from typing import List, Optional
+from typing import Dict, List, Optional
+from urllib.parse import urlparse
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query
 from pydantic import AnyHttpUrl, BaseModel
@@ -47,12 +50,37 @@ def _load_browser_scraper():
 
 REEL_CACHE_TTL_SECONDS = int(os.getenv("REEL_CACHE_TTL_SECONDS", "900"))
 RATE_LIMIT_TTL_SECONDS = int(os.getenv("RATE_LIMIT_TTL_SECONDS", "300"))
+INSTAGRAM_MAX_CONCURRENCY = int(os.getenv("INSTAGRAM_MAX_CONCURRENCY", "2"))
+INSTAGRAM_MIN_REQUEST_INTERVAL_SECONDS = float(os.getenv("INSTAGRAM_MIN_REQUEST_INTERVAL_SECONDS", "1.0"))
 
 app = FastAPI(
     title="Instagram Reels Scraper API",
     description="An API to scrape Instagram Reels.",
     version="0.1.0"
 )
+
+instagram_scrape_semaphore = asyncio.Semaphore(max(1, INSTAGRAM_MAX_CONCURRENCY))
+instagram_request_spacing_lock = asyncio.Lock()
+inflight_reel_tasks: Dict[str, asyncio.Task] = {}
+inflight_reel_tasks_lock = asyncio.Lock()
+last_instagram_request_at = 0.0
+
+
+async def _apply_global_instagram_spacing() -> None:
+    global last_instagram_request_at
+
+    async with instagram_request_spacing_lock:
+        now = time.monotonic()
+        elapsed = now - last_instagram_request_at
+        if elapsed < INSTAGRAM_MIN_REQUEST_INTERVAL_SECONDS:
+            await asyncio.sleep(INSTAGRAM_MIN_REQUEST_INTERVAL_SECONDS - elapsed)
+        last_instagram_request_at = time.monotonic()
+
+
+async def _run_instagram_call_with_guards(call_coro):
+    async with instagram_scrape_semaphore:
+        await _apply_global_instagram_spacing()
+        return await call_coro
 
 # Request model for scraping a reel
 class ScrapeRequest(BaseModel):
@@ -223,9 +251,6 @@ async def scrape_instagram_reel(url: str) -> ReelData:
         ReelData: Scraped reel information
     """
     import instaloader
-    from urllib.parse import urlparse
-    import asyncio
-
     # Extract shortcode from URL
     parsed = urlparse(url)
     parts = [p for p in parsed.path.split("/") if p]
@@ -241,12 +266,52 @@ async def scrape_instagram_reel(url: str) -> ReelData:
         logger.info("Rate limit active; serving cached reel data.")
         return ReelData(**cached)
 
-    L = instaloader.Instaloader()
-    max_retries = 3
-    delay = 5  # seconds, increase on each retry
+    async with inflight_reel_tasks_lock:
+        existing_task = inflight_reel_tasks.get(shortcode)
+        if existing_task:
+            logger.info(f"Joining in-flight scrape task for shortcode: {shortcode}")
+            task_to_await = existing_task
+            created_task = False
+        else:
+            task_to_await = asyncio.create_task(
+                _scrape_reel_with_retry_and_throttle(
+                    instaloader=instaloader,
+                    url=url,
+                    shortcode=shortcode,
+                    cache_key=cache_key,
+                    rate_limit_key=rate_limit_key,
+                    cached=cached,
+                )
+            )
+            inflight_reel_tasks[shortcode] = task_to_await
+            created_task = True
+
+    try:
+        return await task_to_await
+    finally:
+        if created_task:
+            async with inflight_reel_tasks_lock:
+                if inflight_reel_tasks.get(shortcode) is task_to_await:
+                    inflight_reel_tasks.pop(shortcode, None)
+
+
+async def _scrape_reel_with_retry_and_throttle(
+    instaloader,
+    url: str,
+    shortcode: str,
+    cache_key: str,
+    rate_limit_key: str,
+    cached,
+) -> ReelData:
+    loader = instaloader.Instaloader()
+    max_retries = 4
+    base_delay_seconds = 4
+
     for attempt in range(1, max_retries + 1):
         try:
-            post = instaloader.Post.from_shortcode(L.context, shortcode)
+            post = await _run_instagram_call_with_guards(
+                asyncio.to_thread(instaloader.Post.from_shortcode, loader.context, shortcode)
+            )
             reel_data = ReelData(
                 id=post.shortcode,
                 reel_url=url,
@@ -263,7 +328,6 @@ async def scrape_instagram_reel(url: str) -> ReelData:
             return reel_data
         except Exception as e:
             err_msg = str(e)
-            # Detect Instagram rate limit or 401 Unauthorized
             if (
                 "401 Unauthorized" in err_msg or
                 "Please wait a few minutes before you try again" in err_msg or
@@ -279,6 +343,13 @@ async def scrape_instagram_reel(url: str) -> ReelData:
                         status_code=429,
                         detail="Rate limited by Instagram. Please wait a few minutes before retrying."
                     )
-                await asyncio.sleep(delay * attempt)
+
+                jitter = random.uniform(0.8, 1.4)
+                backoff_seconds = base_delay_seconds * attempt * jitter
+                logger.warning(
+                    f"Instagram rate limit detected for {shortcode}. "
+                    f"Retrying in {backoff_seconds:.1f}s (attempt {attempt}/{max_retries})."
+                )
+                await asyncio.sleep(backoff_seconds)
                 continue
             raise ValueError(f"Failed to scrape reel: {err_msg}")
